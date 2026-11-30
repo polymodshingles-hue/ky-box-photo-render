@@ -1,0 +1,17 @@
+{
+ "slug": "brown-box-bird-in-hand",
+ "title": "Brown book-style box with bird photo",
+ "box_style": "book-style",
+ "industry": "other",
+ "finishes": [],
+ "brand_ok": null,
+ "notes": "Classified by Claude from the photos on 2026-11-30; not confirmed yet. Shot on the turntable.",
+ "photos": [
+  {
+   "file": "PXL_20261130_140009463.jpg",
+   "role": "hero",
+   "alt": "Brown box with a photo of a bird in a hand.",
+   "wide": true
+  }
+ ]
+}

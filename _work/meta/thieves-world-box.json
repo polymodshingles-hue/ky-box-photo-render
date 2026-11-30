@@ -1,0 +1,22 @@
+{
+ "slug": "thieves-world-box",
+ "title": "Thieves' World box",
+ "box_style": "book-style",
+ "industry": "other",
+ "finishes": [],
+ "brand_ok": null,
+ "notes": "Classified by Claude from the photos on 2026-11-30; not confirmed yet. Shot on the turntable.",
+ "photos": [
+  {
+   "file": "PXL_20261130_142232160.jpg",
+   "role": "hero",
+   "alt": "Thieves' World box, three-quarter view.",
+   "wide": true
+  },
+  {
+   "file": "PXL_20261130_142344516.jpg",
+   "role": "front",
+   "alt": "Thieves' World box, straight-on view."
+  }
+ ]
+}

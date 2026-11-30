@@ -1,0 +1,22 @@
+{
+ "slug": "makers-mark-bourbon-chocolates",
+ "title": "Maker's Mark Bourbon Chocolates box",
+ "box_style": "two-piece",
+ "industry": "chocolates",
+ "finishes": [],
+ "brand_ok": null,
+ "notes": "Classified by Claude from the photos on 2026-11-30; not confirmed yet. Shot on the turntable.",
+ "photos": [
+  {
+   "file": "PXL_20261130_140534290.jpg",
+   "role": "hero",
+   "alt": "Maker's Mark Bourbon Chocolates box, three-quarter view.",
+   "wide": true
+  },
+  {
+   "file": "PXL_20261130_140536138.jpg",
+   "role": "front",
+   "alt": "Maker's Mark Bourbon Chocolates box, straight-on view."
+  }
+ ]
+}

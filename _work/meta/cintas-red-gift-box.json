@@ -1,0 +1,26 @@
+{
+ "slug": "cintas-red-gift-box",
+ "title": "Cintas red gift box with white ribbon",
+ "box_style": "slipcase-drawer",
+ "industry": "retail-gift",
+ "finishes": [],
+ "brand_ok": null,
+ "notes": "Classified by Claude from the photos on 2026-11-30; not confirmed yet. Shot on the turntable.",
+ "photos": [
+  {
+   "file": "PXL_20261125_200406540.jpg",
+   "role": "hero",
+   "alt": "Cintas red gift box with white ribbon, front view.",
+   "wide": true
+  },
+  {
+   "file": "PXL_20261125_200709389.jpg",
+   "role": "open",
+   "alt": "Cintas red gift box with the drawer slid open."
+  },
+  {
+   "file": "PXL_20261125_200643374.MP.jpg",
+   "role": null
+  }
+ ]
+}
