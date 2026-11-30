@@ -8,7 +8,7 @@ Images are processed BEFORE any cataloging. No meta files, roles or titles are n
 1. Intake: file each loose photo into `PHOTOS/1-ORIGINALS/<product-slug>/` (copy, verify the sha256, then move the loose copy to `PHOTOS/_archive/`). Videos go to `PHOTOS/1b-VIDEOS/`. Rebuild both `_MANIFEST.sha256` files.
 2. Run, repeating until it prints `RAW DONE` or `RAW INCOMPLETE` without a timeout (each call is resumable, use `timeout 170`):
    `python3 -u site/tools/process_raw.py`
-3. Outputs stay in `_work/processed/<slug>/`; review sheets in `_work/processed/reviews/all`. Nothing goes to `2-DONE` yet.
+3. Passed JPGs are copied flat into `PHOTOS/2-DONE` (named `<project>__<photo>.jpg`) and held ones into `PHOTOS/2-HELD`, automatically. Full outputs and review sheets stay in `_work/processed`.
 4. `RAW INCOMPLETE` with only CHECK lines is normal: those photos are held. Report their filenames and reasons. Do NOT edit scripts, overrides, masks or meta, and do not try to fix held photos.
 5. Cataloging (meta, roles, `process_all.py` into `2-DONE`) happens later, only after Shawn reviews the images.
 Model: this runner needs only Haiku. Any code change is a separate job for Claude.
