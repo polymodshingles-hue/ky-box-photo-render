@@ -9,7 +9,7 @@ SRGB_PROFILE = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes(
 import pipeline as flow
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ENGINE = "v17c"
+ENGINE = "v17e"
 
 def validate_output(path, source=None):
     dest = Path(path).resolve()
@@ -403,7 +403,7 @@ def sharp_corners(hull, short=.035, reach=3.0):
         j = (i+1) % n; pts = np.array([P if k == i else pts[k] for k in range(n) if k != j])
     return pts.round().astype(np.int32) if len(pts) >= 3 else None
 
-def convex_fix(fg, min_solidity=.975, restore_tips=False):
+def convex_fix(fg, min_solidity=.975, restore_tips=False, max_add=None):
     """Glossy edges that reflect the bright backdrop get cut out of the AI mask as dashes and notches. A box piece whose outline is already almost convex (solidity >= .975)
     is replaced by its convex hull, which restores straight edges and corners. Concave pieces (open lids, handles, sets) are left alone. Returns (mask, area_added_fraction)."""
     m = (fg > 127).astype(np.uint8); n, lb, st, _ = cv2.connectedComponentsWithStats(m, 8); out = m.copy(); added = 0
@@ -412,9 +412,9 @@ def convex_fix(fg, min_solidity=.975, restore_tips=False):
         c = (lb == i).astype(np.uint8); cs, _ = cv2.findContours(c, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not cs: continue
         cc = max(cs, key=cv2.contourArea); hull = cv2.convexHull(cc); ha = cv2.contourArea(hull); ca = cv2.contourArea(cc)
-        if ha > 0 and ca/ha >= min_solidity:
+        if ha > 0 and ca/ha >= min_solidity and (max_add is None or (ha-ca)/ca <= max_add):
             h = np.zeros_like(m); cv2.fillPoly(h, [hull], 1)
-            sp = sharp_corners(hull) if restore_tips else None
+            sp = sharp_corners(hull, short=.07) if restore_tips else None
             if sp is not None: cv2.fillPoly(h, [sp], 1)          # rounded-off box corners get their sharp tip back (never removes area)
             added += int((h > out).sum()); out = np.maximum(out, h)
     return (out*255).astype(np.uint8), added/max(1, int(m.sum()))
@@ -509,6 +509,134 @@ def boundary_support(rgb, mask):
     nearby = cv2.dilate(edges, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
     return float((nearby[outline > 0] > 0).mean())
 
+def solidity(fg):
+    """Area / convex-hull area of each box piece (pieces over 3% of the biggest). Returns the lowest value; 1.0 = fully convex."""
+    n, lb, st, _ = cv2.connectedComponentsWithStats((fg > 127).astype(np.uint8), 8)
+    if n < 2: return 1.0
+    big = st[1:, cv2.CC_STAT_AREA].max(); low = 1.0
+    for i in range(1, n):
+        if st[i, cv2.CC_STAT_AREA] < .03*big: continue
+        cs, _ = cv2.findContours((lb == i).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        c = max(cs, key=cv2.contourArea); ha = cv2.contourArea(cv2.convexHull(c))
+        if ha > 0: low = min(low, cv2.contourArea(c)/ha)
+    return float(low)
+
+def pedestal_check(fg):
+    """Turntable or tent in the cutout shows up as an abrupt change in outline width low on the shape: the width suddenly drops and stays low (a pedestal under a wide box) or jumps and stays high
+    (a table wider than the box). The natural V of a box bottom seen at an angle is a gradual taper and is ignored. Returns a short description or None."""
+    n, lb, st, _ = cv2.connectedComponentsWithStats((fg > 127).astype(np.uint8), 8)
+    if n < 2: return None
+    mm = lb == (1+int(np.argmax(st[1:, cv2.CC_STAT_AREA])))
+    f = 4; mm = mm[::f, ::f]; rows = np.where(mm.any(1))[0]
+    if len(rows) < 60: return None
+    y0, y1 = rows[0], rows[-1]; h = y1-y0+1
+    w = np.array([(lambda c: c[-1]-c[0]+1)(np.where(mm[y])[0]) if mm[y].any() else 0 for y in range(y0, y1+1)], float)
+    k = max(3, int(h*.03))
+    for y in range(int(h*.40), int(h*.82)):
+        above = w[max(0, y-k):y].mean(); below = w[y:y+k].mean(); plateau = w[y+k:y+4*k].mean() if y+4*k <= h else None
+        if above < 1 or plateau is None: continue
+        if below < .72*above and plateau < .72*above: return 'width drops %.0f%% low on the shape (pedestal or turntable)' % (100*(1-plateau/above))
+        if below > 1.30*above and plateau > 1.30*above: return 'width jumps %.0f%% low on the shape (turntable or table)' % (100*(plateau/above-1))
+    return None
+
+def curved_bottom(fg):
+    """A box's lower outline is a few straight lines; a turntable shows as a large smooth arc. Fits the lowest outline of the biggest piece with three straight segments and returns the worst gap as a
+    fraction of the shape height (near 0 for boxes, 0.06 or more when a round turntable is in the cutout)."""
+    n, lb, st, _ = cv2.connectedComponentsWithStats((fg > 127).astype(np.uint8), 8)
+    if n < 2: return 0.0
+    mm = (lb == (1+int(np.argmax(st[1:, cv2.CC_STAT_AREA]))))[::4, ::4]
+    cols = np.where(mm.any(0))[0]; rows = np.where(mm.any(1))[0]
+    if len(cols) < 40 or len(rows) < 40: return 0.0
+    x = np.arange(cols[0], cols[-1]+1); yb = np.array([np.where(mm[:, c])[0][-1] if mm[:, c].any() else np.nan for c in x], float)
+    ok = ~np.isnan(yb); x, yb = x[ok], yb[ok]; h = rows[-1]-rows[0]+1
+    if len(x) < 40: return 0.0
+    yb = np.convolve(yb, np.ones(5)/5, mode='same'); x, yb = x[3:-3], yb[3:-3]
+    best = 1e9; idx = list(range(10, len(x)-10, 4))
+    def err(i, j):
+        xs_, ys_ = x[i:j+1], yb[i:j+1]
+        if len(xs_) < 3: return 0.0
+        co = np.polyfit(xs_, ys_, 1); return float(np.abs(np.polyval(co, xs_)-ys_).max())
+    for p in idx:                       # three straight segments: left edge, bottom, right edge (a 3/4-view box has these); an arc cannot be fit by them
+        for q in idx:
+            if q <= p+6: continue
+            best = min(best, max(err(0, p), err(p, q), err(q, len(x)-1)))
+    return float(best/h)
+
+def backdrop_in_cutout(a, fg, med):
+    """Colored (blue/green) backdrop only: a blob of pixels matching the backdrop colour INSIDE the cutout means the turntable top or backdrop was kept as part of the box. Returns the biggest such blob as a
+    fraction of the cutout area (about 0 for normal photos)."""
+    if med is None or np.max(med)-np.min(med) <= 40: return 0.0
+    f = 4; s = a[::f, ::f]; m = (fg[::f, ::f] > 127).astype(np.uint8)
+    if m.sum() < 100: return 0.0
+    inner = cv2.erode(m, np.ones((5, 5), np.uint8))
+    lab = cv2.cvtColor(s, cv2.COLOR_RGB2LAB).astype(np.float32); ref = cv2.cvtColor(np.uint8(np.clip(med, 0, 255)).reshape(1, 1, 3), cv2.COLOR_RGB2LAB).astype(np.float32).reshape(3)
+    d = np.sqrt(((lab-ref)**2*np.array([.4, 1, 1], np.float32)).sum(2))
+    hit = ((d < 14) & (inner > 0)).astype(np.uint8); hit = cv2.morphologyEx(hit, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    n, lb, st, _ = cv2.connectedComponentsWithStats(hit, 8)
+    return float(st[1:, cv2.CC_STAT_AREA].max()/max(1, int(m.sum()))) if n > 1 else 0.0
+
+def backdrop_noise(a, fg):
+    """Std-dev of lightness in the backdrop ring outside the box (1/8 scale). A clean backdrop is smooth (< ~20); a tent wall, table edge or turntable in frame is not."""
+    _f = 8; s = a[::_f, ::_f]; m = fg[::_f, ::_f]
+    h, w = s.shape[:2]; k = max(3, int(max(h, w)*.03))
+    wide = cv2.dilate((m > 127).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    ring = np.zeros((h, w), bool); bw = max(2, int(min(h, w)*.12)); ring[:bw] = True; ring[-bw:] = True; ring[:, :bw] = True; ring[:, -bw:] = True
+    sel = ring & (wide == 0)
+    if sel.mean() < .02: return 0.0
+    L = cv2.cvtColor(cv2.GaussianBlur(s, (0, 0), 1), cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gx = cv2.Sobel(L, cv2.CV_32F, 1, 0); gy = cv2.Sobel(L, cv2.CV_32F, 0, 1); g = np.sqrt(gx**2+gy**2)
+    return float(np.percentile(g[sel], 97))
+
+def rim_decontaminate(a, fg, frac=.022, apply=True):
+    """Blue backdrop light reflects off glossy edges as a blue strip. Inside a rim along the outline, pixels clearly bluer than the box colour just inside them get their colour (a*, b*)
+    pulled to that inner colour; lightness (shading) is kept. Real blue art is untouched because its inner neighbours are blue too. Returns (image, share of rim pixels that were contaminated)."""
+    m = (fg > 127).astype(np.uint8); R = max(8, int(max(m.shape)*frac))
+    d = cv2.distanceTransform(m, cv2.DIST_L2, 3); rim = (d > 0) & (d <= R); core = (d > R).astype(np.float32)
+    if core.sum() < 500 or not rim.any(): return a, 0.0
+    lab = cv2.cvtColor(a, cv2.COLOR_RGB2LAB).astype(np.float32); sg = max(4.0, R*.8)
+    den = cv2.GaussianBlur(core, (0, 0), sg); ok = den > .02; dn = np.maximum(den, 1e-4)
+    inner = [cv2.GaussianBlur(lab[..., c]*core, (0, 0), sg)/dn for c in (1, 2)]
+    blueness = (inner[1]-lab[..., 2]) + .5*np.maximum(inner[0]-lab[..., 1], 0)
+    contaminated = (blueness > 9) & (lab[..., 2] < 130) & ok & rim
+    share = float(contaminated[rim].mean())
+    if not apply: return a, share
+    ramp = np.clip((R-d)/(R*.4), 0, 1)
+    w = np.clip((blueness-9)/12.0, 0, 1)*ramp*(ok & rim)
+    w = cv2.GaussianBlur(w.astype(np.float32), (0, 0), 1.5)*(m > 0)
+    for c, i in ((1, 0), (2, 1)): lab[..., c] = lab[..., c]+w*(inner[i]-lab[..., c])
+    return cv2.cvtColor(np.clip(lab, 0, 255).astype(np.uint8), cv2.COLOR_LAB2RGB), share
+
+
+def regrow(a, fg, reach=.012, max_add=.08):
+    """The AI outline sometimes sits a few pixels inside the true edge (pale or glossy edges next to a similar backdrop). Fit the smooth backdrop from the frame border, then add pixels that sit within
+    reach of the outline, differ from that backdrop AND still look like the box colour just inside the outline. Returns (mask, area_added_fraction); rejected (original returned, -1) if it would add > max_add."""
+    h, w = fg.shape; sc = 900.0/max(h, w); sw, sh = int(w*sc), int(h*sc)
+    m = (cv2.resize(fg, (sw, sh), interpolation=cv2.INTER_AREA) > 127).astype(np.uint8)
+    if m.sum() < 200: return fg, 0.0
+    lab = cv2.cvtColor(cv2.GaussianBlur(cv2.resize(a, (sw, sh), interpolation=cv2.INTER_AREA), (0, 0), 1.5), cv2.COLOR_RGB2LAB).astype(np.float32)
+    kk = max(5, int(max(sw, sh)*.05)); far = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*kk+1, 2*kk+1))) == 0
+    ring = np.zeros((sh, sw), bool); b = max(4, int(min(sw, sh)*.08)); ring[:b] = ring[-b:] = True; ring[:, :b] = ring[:, -b:] = True; ring &= far
+    if ring.sum() < 300: return fg, 0.0
+    yy, xx = np.mgrid[0:sh, 0:sw]; X = xx/sw; Y = yy/sh; A = np.stack([np.ones_like(X), X, Y, X*X, Y*Y, X*Y], -1)
+    d2 = np.zeros((sh, sw), np.float32)
+    for c in range(3):
+        co, *_ = np.linalg.lstsq(A[ring], lab[..., c][ring], rcond=None); d2 += (lab[..., c]-A@co)**2
+    dist = np.sqrt(d2); r = dist[ring]; thr = max(9.0, float(np.median(r)+4*r.std()))
+    R = max(3, int(max(sw, sh)*reach)); ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*R+1, 2*R+1))
+    near = (cv2.dilate(m, ker) > 0) & (m == 0); core = cv2.erode(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*R+1, 2*R+1))).astype(np.float32)
+    if core.sum() < 100: return fg, 0.0
+    sg = max(4.0, R*1.5); den = np.maximum(cv2.GaussianBlur(core, (0, 0), sg), 1e-4)
+    inner = np.stack([cv2.GaussianBlur(lab[..., c]*core, (0, 0), sg)/den for c in range(3)], -1)
+    dbox = np.sqrt(((lab-inner)**2*np.array([.5, 1, 1], np.float32)).sum(2))
+    add = near & (dist > thr) & (dbox < 28)
+    out = np.maximum(m, add.astype(np.uint8)); out = cv2.morphologyEx(out, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    n, lb, st, _ = cv2.connectedComponentsWithStats(out, 8)
+    if n > 2: out = (st[:, 4] >= .02*st[1:, 4].max())[lb].astype(np.uint8)*(lb > 0)
+    frac = (int(out.sum())-int(m.sum()))/max(1, int(m.sum()))
+    if frac > max_add or frac < 0: return fg, -1.0
+    big = cv2.resize(out*255, (w, h), interpolation=cv2.INTER_LINEAR)
+    return np.maximum(fg, ((big > 127)*255).astype(np.uint8)), frac
+
 def run(src, out, long=2400, pad=.125, wide=True, options=None):
     name = os.path.basename(src)
     out = str(out)
@@ -572,6 +700,11 @@ def run(src, out, long=2400, pad=.125, wide=True, options=None):
                             problems.append('Large interior mask holes')
                         elif hole_frac > .002:
                             warn.append('Interior mask holes filled')
+                    if not ov.get('see_through') and not ov.get('no_hull'):      # v17d: close notches/gaps by default (boxes are convex); sharpen clipped corners
+                        fg, _hadd = convex_fix(fg, min_solidity=.88, restore_tips=ov.get('square_tips', False), max_add=.05)
+                        if _hadd > .004: warn.append('mask gaps closed (+%.1f%% area)' % (_hadd*100))
+                        _sol = solidity(fg)
+                        if _sol < .93: problems.append('mask not solid (%.2f): a chunk may be missing' % _sol)
                     if ov.get('straight_closed_edges'):
                         fg, _hadd = convex_fix(fg, restore_tips=ov.get('square_tips', False))
                         if ov.get('see_through'):
@@ -605,6 +738,8 @@ def run(src, out, long=2400, pad=.125, wide=True, options=None):
             raw = cv2.warpPerspective(raw, _M, (_ww, _hh), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
             fg = ((cv2.warpPerspective(fg, _M, (_ww, _hh), flags=cv2.INTER_LINEAR) > 127)*255).astype(np.uint8)
         else: problems.append('keystone: outline is not a 4-corner shape')
+    _ped = pedestal_check(fg) if not ov.get('allow_base') else None
+    if _ped: problems.append('turntable or tent in cutout: ' + _ped)
     ys, xs = np.where(fg > 127); H, W = fg.shape
     box_px = int(max(xs.max()-xs.min(), ys.max()-ys.min())+1)
     if box_px < 1500: problems.append('box only %d px (enlarged too much)' % box_px)
@@ -620,6 +755,8 @@ def run(src, out, long=2400, pad=.125, wide=True, options=None):
     else:
         a = apply_repairs(wb(raw, ov.get('neutral_rgb', med)), ov); _t = med
     spill = int(np.argmax(_t)) if _t.max()-_t.min() > 40 else None
+    _bic = backdrop_in_cutout(raw, fg, med) if not ov.get('allow_base') else 0.0
+    if _bic > .03: problems.append('backdrop or turntable top inside the cutout (%.0f%% of box)' % (_bic*100))
     l, r, t, b = xs.min(), xs.max(), ys.min(), ys.max(); side = max(r-l, b-t); P = int(side*(pad+.12))
     cx, cy = (l+r)//2, (t+b)//2; half = side//2+P
     L, R, T, B = max(0, cx-half), min(W, cx+half), max(0, cy-half), min(H, cy+half)
@@ -627,6 +764,10 @@ def run(src, out, long=2400, pad=.125, wide=True, options=None):
     k = 3200/max(a.shape[:2])
     if k < 1: a = cv2.resize(a, None, fx=k, fy=k, interpolation=cv2.INTER_AREA); fg = cv2.resize(fg, (a.shape[1], a.shape[0]), interpolation=cv2.INTER_LINEAR)
     fg0_area = int((fg > 127).sum())
+    if not ov.get('no_regrow'):
+        fg, _rg = regrow(a, fg)
+        if _rg > .004: warn.append('edge regrown (+%.1f%% area)' % (_rg*100))
+        elif _rg < 0: warn.append('edge regrow rejected (would add too much)')
     fg, edge_moved = snap_edge(a, fg)
     snap_area = int((fg > 127).sum())
     if edge_moved < 0: warn.append('outline check rejected (area changed >15%): AI outline kept')
@@ -637,8 +778,10 @@ def run(src, out, long=2400, pad=.125, wide=True, options=None):
         a = despill(a, fg, spill, _pr); a = edge_decolor(a, fg); a = cast_fix(a, fg, _pr); a = haze_fix(a, fg, _pr)      # gloss_fix removed (B4): it turned real navy/blue art black
         _c1 = _chroma(a, fg > 127)
         if _c0 >= 8 and _c1 < .75*_c0: problems.append('color strength dropped %.0f%% (%.1f->%.1f)' % ((1-_c1/_c0)*100, _c0, _c1))
+    a, _rimshare = rim_decontaminate(a, fg)       # v17d: blue backdrop light on edges, always
+    if _rimshare > .35: warn.append('heavy blue edge spill (%.0f%% of rim), fixed: check' % (_rimshare*100))
     nd = 0
-    if ov.get('dust_cleanup'):
+    if ov.get('dust_cleanup', True):
         a, nd = clean_dust(a, fg)
     if ov.get('tone', 'capture') in ('auto', 'white'):
         a = flatten(a, fg, tone=ov.get('tone'))
