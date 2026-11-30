@@ -1,9 +1,12 @@
-0-DROP        Loose photos and videos awaiting identification.
-1-ORIGINALS   Original photos grouped by project. The renderer reads these files.
-2-DONE        Local four-variant deliveries and project sidecars.
-3-SPIN        Local standalone spin viewers.
-_tests        Historical test shots.
+PHOTOS - how this is organized (do not rename these folders)
 
-Shoot one project at a time with the regular 1× lens, tripod, locked exposure and locked white balance. Use diffuse lighting and photograph a neutral reference for the session. Use matte blue for ordinary stock, a light backdrop for blue or navy boxes, and a white card above and in front of glossy panels. Leave space around corners, lids and inserts. The renderer supplies approximately 80% square framing.
+0-DROP        THE inbox. New phone photos and videos land here, loose. Claude sorts them out.
+1-ORIGINALS   Original photos, one folder per product (<slug>). NEVER edited or deleted. _MANIFEST.sha256 = hash of every file.
+1b-VIDEOS     Original videos (spin shots), one folder per product. NEVER edited or deleted.
+2-DONE        Finished, named photos per product. Only this goes to the website, later, on Shawn's say-so.
+3-SPIN        Finished 360 spin viewers.
+_archive      Old test shots, replaced finals, old review sheets. Keep.
 
-Run through site/tools/WORKHORSE.md. Inspect a delivered cutout and master at full size before continuing a large shoot.
+Work files are in _work (masks, meta, processed). _work\_archive = old scripts and backups.
+Instructions for the workhorse: WORKHORSE_PROMPT.md in the project root.
+Run: python site/tools/process_all.py [slug]
