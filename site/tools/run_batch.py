@@ -44,7 +44,7 @@ def run(selected):
     for project in folders:
         directory = F.ORIGINALS / project
         try:
-            meta = F.manifest(project) if (F.META / (project + '.json')).exists() else {}
+            meta = F.manifest(project) if (F.raw_mode() or (F.META / (project + '.json')).exists()) else {}
         except (ValueError, KeyError, TypeError) as exc:
             print('ERROR project metadata:', project, exc)
             bad = True

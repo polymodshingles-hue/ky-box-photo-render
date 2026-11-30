@@ -38,8 +38,14 @@ def slug(value):
         raise ValueError(f'Invalid project name: {value!r}')
     return value
 
+def raw_mode():
+    return os.environ.get('KYBOX_RAW') == '1'
+
 def manifest(project):
     name = slug(project)
+    if raw_mode():      # process-first: every .jpg in the folder is rendered; no catalog needed until after review
+        files = sorted(p.name for p in (ORIGINALS / name).iterdir() if p.is_file() and p.suffix.lower() == '.jpg')
+        return dict(slug=name, photos=[dict(file=f, role='raw') for f in files])
     path = META / (name + '.json')
     m = read_json(path)
     if m.get('slug') != name:

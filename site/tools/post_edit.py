@@ -9,7 +9,7 @@ SRGB_PROFILE = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes(
 import pipeline as flow
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ENGINE = "v17b"
+ENGINE = "v17c"
 
 def validate_output(path, source=None):
     dest = Path(path).resolve()

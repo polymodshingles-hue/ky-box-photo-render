@@ -1,7 +1,17 @@
 # Photo workhorse: start here
 
 ## Paste this (short prompt)
-> Read `WORKHORSE_PROMPT.md` in the project root and follow it. Process everything waiting in `PHOTOS/0-DROP`. Never publish, never edit `catalog.json`, never delete or edit originals. Report when done using the format at the bottom.
+> Read `WORKHORSE_PROMPT.md` in the project root and follow it. Process everything waiting in `PHOTOS/0-DROP` using the PROCESS-FIRST steps below. Never publish, never edit `catalog.json`, never delete or edit originals. Report when done using the format at the bottom.
+
+## PROCESS-FIRST (current mode, engine v17c; read this before anything else)
+Images are processed BEFORE any cataloging. No meta files, roles or titles are needed yet.
+1. Intake: file each loose photo into `PHOTOS/1-ORIGINALS/<product-slug>/` (copy, verify the sha256, then move the loose copy to `PHOTOS/_archive/`). Videos go to `PHOTOS/1b-VIDEOS/`. Rebuild both `_MANIFEST.sha256` files.
+2. Run, repeating until it prints `RAW DONE` or `RAW INCOMPLETE` without a timeout (each call is resumable, use `timeout 170`):
+   `python3 -u site/tools/process_raw.py`
+3. Outputs stay in `_work/processed/<slug>/`; review sheets in `_work/processed/reviews/all`. Nothing goes to `2-DONE` yet.
+4. `RAW INCOMPLETE` with only CHECK lines is normal: those photos are held. Report their filenames and reasons. Do NOT edit scripts, overrides, masks or meta, and do not try to fix held photos.
+5. Cataloging (meta, roles, `process_all.py` into `2-DONE`) happens later, only after Shawn reviews the images.
+Model: this runner needs only Haiku. Any code change is a separate job for Claude.
 
 ## What this is
 A local pipeline that turns phone photos of rigid boxes (shot in the small booth) into website-gallery images. Engine version is in `site/tools/post_edit.py` (`ENGINE`, now v17b). Everything stays on this computer. Nothing goes to the website until Shawn says so.
