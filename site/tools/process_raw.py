@@ -13,23 +13,28 @@ import shutil
 
 
 def export_flat():
-    """Copy each rendered 2400 JPG flat into PHOTOS/2-DONE (passed) or PHOTOS/2-HELD (CHECK rows) as <project>__<photo>.jpg."""
+    """Copy each rendered 2400 JPG flat into PHOTOS/2-DONE (passed, 001.jpg...) or PHOTOS/2-HELD (CHECK rows, H001.jpg...).
+    Numbers follow sorted project/photo order. The map is PHOTOS/NUMBER-MAP.csv (number, project, original filename, status)."""
     report = F.read_json(F.REPORT, {})
-    counts = {'2-DONE': 0, '2-HELD': 0}
-    for folder in counts:
+    for folder in ('2-DONE', '2-HELD'):
         out = F.checked(F.ROOT / 'PHOTOS' / folder)
         out.mkdir(parents=True, exist_ok=True)
         for old in out.glob('*.jpg'):
             old.unlink()
+    n = {'done': 0, 'CHECK': 0}
+    rows = ['number,project,original,status,note']
     for key, row in sorted(report.items()):
-        if row.get('status') not in ('done', 'CHECK'):
+        if row.get('status') not in n:
             continue
         project, name = key.split('/')
+        n[row['status']] += 1
+        label = f"{n['done']:03d}" if row['status'] == 'done' else f"H{n['CHECK']:03d}"
         folder = '2-DONE' if row['status'] == 'done' else '2-HELD'
         src = F.PROCESSED / project / (name.rsplit('.', 1)[0] + '.jpg')
-        shutil.copy2(src, F.ROOT / 'PHOTOS' / folder / f'{project}__{name.rsplit(".", 1)[0]}.jpg')
-        counts[folder] += 1
-    print('Flat export:', counts['2-DONE'], 'passed in PHOTOS/2-DONE,', counts['2-HELD'], 'held in PHOTOS/2-HELD')
+        shutil.copy2(src, F.ROOT / 'PHOTOS' / folder / f'{label}.jpg')
+        rows.append(f"{label},{project},{name},{row['status']},\"{row.get('qc', '')}\"")
+    (F.ROOT / 'PHOTOS' / 'NUMBER-MAP.csv').write_text('\n'.join(rows) + '\n', encoding='utf-8')
+    print('Flat export:', n['done'], 'passed in PHOTOS/2-DONE (001...),', n['CHECK'], 'held in PHOTOS/2-HELD (H001...). Map: PHOTOS/NUMBER-MAP.csv')
 
 
 def main(selected):
