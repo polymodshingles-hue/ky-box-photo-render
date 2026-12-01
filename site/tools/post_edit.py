@@ -9,7 +9,7 @@ SRGB_PROFILE = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes(
 import pipeline as flow
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ENGINE = "v17h"
+ENGINE = "v17i"
 
 def validate_output(path, source=None):
     dest = Path(path).resolve()
@@ -552,6 +552,239 @@ def fill_notches(fg, max_depth=.02, max_ratio=.10):
             cv2.fillPoly(out, [seg], 1)
     return (out*255).astype(np.uint8), float(int(out.sum())-int(m.sum()))/max(1, int(m.sum()))
 
+def reopen_gaps(img, pre, new, thr=7.0, edge_max=1.8, dbg=None):
+    """v17i. convex_fix / fill_notches close dents in the outline without looking at the photo, so the slit of backdrop between two boxes standing side by side was filled
+    in and shipped as a blue wedge. Look at what those steps ADDED (new minus pre): added pixels that have the colour of the backdrop right next to them, and are reached
+    from the backdrop without crossing anything else, are backdrop, and are taken out again (the backdrop colour is followed step by step into the slit, so a slit that
+    runs from the dark backdrop down to the lit turntable is followed all the way). Thin strips stay filled (a glossy edge that mirrors the backdrop is thin and is not
+    exactly backdrop coloured), and so does any dent whose fill line runs along a visible edge in the photo (a mirror-like lip the AI mask missed: the fill was right).
+    Returns (mask, share of the box area reopened)."""
+    H, W = new.shape; sc = min(1.0, 1600.0/max(H, W)); sz = (max(1, int(W*sc)), max(1, int(H*sc)))
+    p = cv2.resize(pre, sz, interpolation=cv2.INTER_NEAREST) > 127; n = cv2.resize(new, sz, interpolation=cv2.INTER_NEAREST) > 127
+    added = n & ~p
+    if added.sum() < 60: return new, 0.0
+    ys, xs = np.where(n); size = max(xs.max()-xs.min(), ys.max()-ys.min())+1; sg = max(6.0, size*.012); pad = int(4*sg)
+    ya, xa = np.where(added); y0, y1, x0, x1 = max(0, ya.min()-pad), min(sz[1], ya.max()+pad+1), max(0, xa.min()-pad), min(sz[0], xa.max()+pad+1)
+    lab = cv2.cvtColor(cv2.GaussianBlur(cv2.resize(img, sz, interpolation=cv2.INTER_AREA), (0, 0), 1.0), cv2.COLOR_RGB2LAB).astype(np.float32); lab[..., 0] *= .5
+    lab = lab[y0:y1, x0:x1]; o0 = (~n[y0:y1, x0:x1]).astype(np.float32)
+    grad = sum(np.hypot(cv2.Sobel(lab[..., c], cv2.CV_32F, 1, 0), cv2.Sobel(lab[..., c], cv2.CV_32F, 0, 1)) for c in range(3))/8.0
+    grad = cv2.dilate(grad, np.ones((5, 5), np.uint8))
+    mouth = (cv2.dilate(o0.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & (cv2.distanceTransform(1-p[y0:y1, x0:x1].astype(np.uint8), cv2.DIST_L2, 3) > 6)
+    # anchor: the backdrop colour carried in from the real outside over a long range. Reopened pixels must share its hue (a*, b*), whatever their lightness; this stops
+    # the step-by-step following from creeping across a soft edge into a pale box face.
+    d0 = cv2.GaussianBlur(o0, (0, 0), 5*sg); far = [cv2.GaussianBlur(lab[..., c]*o0, (0, 0), 5*sg)/np.maximum(d0, 1e-4) for c in (1, 2)]
+    inpal = (d0 > .01) & (np.hypot(lab[..., 1]-far[0], lab[..., 2]-far[1]) < 12.0)
+    add = added[y0:y1, x0:x1] & inpal; outside = ~n[y0:y1, x0:x1]; removed = np.zeros_like(add); k3 = np.ones((3, 3), np.uint8)
+    for _ in range(30):
+        o = outside.astype(np.float32); den = cv2.GaussianBlur(o, (0, 0), sg)
+        bg = cv2.GaussianBlur(lab*o[..., None], (0, 0), sg)/np.maximum(den, 1e-4)[..., None]
+        cand = add & ~removed & (den > .08) & (np.linalg.norm(lab-bg, axis=2) < thr)
+        if not cand.any(): break
+        _, lb = cv2.connectedComponents(cand.astype(np.uint8), 8)
+        touch = np.unique(lb[(cv2.dilate(outside.astype(np.uint8), k3) > 0) & cand])
+        grow = np.isin(lb, touch[touch > 0])
+        if not grow.any(): break
+        removed |= grow; outside |= grow
+    if not removed.any(): return new, 0.0
+    r = max(2, int(round(size*.003)))
+    thick = cv2.morphologyEx(removed.astype(np.uint8), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*r+1, 2*r+1)))
+    nn, lb, st, _ = cv2.connectedComponentsWithStats(removed.astype(np.uint8), 8); keep = np.zeros(nn, bool)
+    for i in range(1, nn):
+        ci = lb == i; io = ci & mouth                      # the line the fill drew across the dent, away from its two ends
+        # a visible edge along that line is the real outline of a mirror-like lip the AI mask missed (the fill was right): keep it. Plain backdrop there = a gap.
+        es = float(np.median(grad[io])) if io.sum() >= 8 else 99.0
+        keep[i] = st[i, cv2.CC_STAT_AREA] >= max(40, .0004*n.sum()) and thick[ci].sum() >= .35*st[i, cv2.CC_STAT_AREA] and es < edge_max
+        if dbg is not None: dbg.append((int(st[i, cv2.CC_STAT_AREA]), round(es, 2), bool(keep[i])))
+    rem = keep[lb]
+    if not rem.any(): return new, 0.0
+    full = np.zeros(sz[::-1], np.uint8); full[y0:y1, x0:x1] = rem
+    big = cv2.resize(full*255, (W, H), interpolation=cv2.INTER_LINEAR) > 127
+    out = new.copy(); out[big & (pre <= 127)] = 0
+    return out, float(rem.sum())/max(1, int(n.sum()))
+
+def _side_lines(m, eps=.004):
+    """Outline of the biggest piece as a polygon: returns (contour points, [(i0, i1, n_pts, line or None)] per polygon side, perimeter). line = (point, unit direction)
+    fitted to the middle 70% of the outline between two polygon corners, or None when that stretch is not straight (curved lip, chord across an open lid)."""
+    cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cs: return None
+    c = max(cs, key=cv2.contourArea).reshape(-1, 2)
+    if len(c) < 200: return None
+    hull = cv2.convexHull(c.reshape(-1, 1, 2)); per = cv2.arcLength(hull, True)
+    poly = cv2.approxPolyDP(hull, eps*per, True).reshape(-1, 2)
+    if not 3 <= len(poly) <= 10: return None
+    idx = sorted(set(int(np.argmin(((c-p)**2).sum(1))) for p in poly)); sides = []
+    for j, i0 in enumerate(idx):
+        i1 = idx[(j+1) % len(idx)]; pts = c[i0:i1+1] if i1 > i0 else np.concatenate([c[i0:], c[:i1+1]])
+        n = len(pts); mid = pts[int(.15*n):max(int(.85*n), int(.15*n)+1)].astype(np.float32); line = None
+        if len(mid) >= 30:
+            vx, vy, px, py = cv2.fitLine(mid, cv2.DIST_HUBER, 0, .01, .01).ravel()
+            res = np.abs((mid[:, 0]-px)*vy-(mid[:, 1]-py)*vx)
+            if np.median(res) < 1.5 and np.percentile(res, 90) < 4.0: line = (np.array([px, py], np.float64), np.array([vx, vy], np.float64))
+        sides.append((i0, i1, float(np.hypot(*(c[i1]-c[i0]).astype(float))), line))
+    return c, sides, per
+
+def _meet(l1, l2):
+    (p1, d1), (p2, d2) = l1, l2; den = d1[0]*d2[1]-d1[1]*d2[0]
+    if abs(den) < .05: return None                       # nearly parallel
+    t = ((p2[0]-p1[0])*d2[1]-(p2[1]-p1[1])*d2[0])/den
+    return p1+t*d1
+
+def complete_corners(a, fg, long=.10, short=.08):
+    """v17i. When the AI mask loses a box corner (pale glossy top, blown highlight), the convex hull can only bridge the hole with a slanted chamfer: the corner is cut off.
+    Where one to three short polygon sides sit between two long STRAIGHT sides, extend the two long sides to where they meet and add the part of that corner triangle that is not
+    backdrop coloured (so a real chamfer, or the thin depth edge of a book seen front-on, adds nothing). Bottom corners are skipped (contact shadow is not backdrop coloured
+    either). fit_edge afterwards puts the line on the real edge. Returns (mask, area added fraction)."""
+    m = (fg > 127).astype(np.uint8); sl = _side_lines(m)
+    if sl is None: return fg, 0.0
+    c, sides, per = sl; n = len(sides); h, w = m.shape
+    ys, xs = np.where(m > 0); top, bot = ys.min(), ys.max(); size = max(xs.max()-xs.min(), bot-top)+1; cen = np.array([xs.mean(), ys.mean()])
+    tris = []; islong = [sd[3] is not None and sd[2] >= long*per for sd in sides]
+    for j in range(n):                                    # a run of 1-3 short sides (the hull's bridge over the lost corner) between two long straight sides
+        if not islong[j]: continue
+        run = []; k = (j+1) % n
+        while not islong[k] and len(run) < 4 and k != j: run.append(k); k = (k+1) % n
+        if not 1 <= len(run) <= 3 or not islong[k]: continue
+        ln = sum(sides[r][2] for r in run)
+        if ln > 2*short*per or ln < 12 or max(sides[r][2] for r in run) > 1.2*short*per: continue
+        P = _meet(sides[j][3], sides[k][3])
+        if P is None: continue
+        V = [c[sides[run[0]][0]].astype(np.float64)]+[c[sides[r][1]].astype(np.float64) for r in run]; mid = (V[0]+V[-1])/2
+        if np.hypot(*(P-mid)) > 1.2*max(ln, 20) or np.dot(P-mid, mid-cen) <= 0: continue      # the corner must lie just outside the bridge
+        if P[1] > bot-.10*(bot-top): continue
+        tris.append(np.round(np.array([P]+V)).astype(np.int32))
+    if not tris: return fg, 0.0
+    tri = np.zeros_like(m); cv2.fillPoly(tri, tris, 1); tri &= (1-m)
+    if tri.sum() < 30: return fg, 0.0
+    y, x = np.where(tri > 0); sg = max(8.0, size*.02); pad = int(4*sg); y0, y1, x0, x1 = max(0, y.min()-pad), min(h, y.max()+pad+1), max(0, x.min()-pad), min(w, x.max()+pad+1)
+    lab = cv2.cvtColor(cv2.GaussianBlur(a[y0:y1, x0:x1], (0, 0), 1.2), cv2.COLOR_RGB2LAB).astype(np.float32); lab[..., 0] *= .3      # chroma decides: a shadow is still backdrop
+    k = max(5, int(size*.006)) | 1
+    o = (cv2.dilate(np.maximum(m, tri)[y0:y1, x0:x1], np.ones((k, k), np.uint8)) == 0).astype(np.float32)
+    den = cv2.GaussianBlur(o, (0, 0), sg); bg = cv2.GaussianBlur(lab*o[..., None], (0, 0), sg)/np.maximum(den, 1e-4)[..., None]
+    nonbg = ((np.linalg.norm(lab-bg, axis=2) > 10.0) & (den > .02)).astype(np.uint8)
+    out = m.copy(); added = 0
+    for t in tris:
+        one = np.zeros_like(m); cv2.fillPoly(one, [t], 1); one &= (1-m); sub = one[y0:y1, x0:x1]
+        add = cv2.morphologyEx(sub & nonbg, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        if sub.sum() < 30 or add.sum() < .5*sub.sum(): continue
+        nn, lb = cv2.connectedComponents(add, 8); touch = np.unique(lb[(cv2.dilate(m[y0:y1, x0:x1], np.ones((5, 5), np.uint8)) > 0) & (add > 0)])
+        add = np.isin(lb, touch[touch > 0]).astype(np.uint8)
+        add = cv2.morphologyEx(add, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8)) & sub
+        out[y0:y1, x0:x1] |= add; added += int(add.sum())
+    if added == 0 or added > .03*m.sum(): return fg, 0.0
+    return (out*255).astype(np.uint8), added/max(1, int(m.sum()))
+
+def trim_spikes(fg, long=.10, tol=1.5, min_out=6.0, max_out=.06, max_cut=.008):
+    """v17i. An unglued flap or paper lip that sticks up past a box corner (the "horn"). The convex-hull trim cannot remove it because the tip of the lip IS a hull corner.
+    Fit a straight line to the middle of each long side of the outline, let neighbouring lines meet, and cut whatever sticks out past either line near that corner.
+    Only removes pixels; needs both sides straight; skipped unless something sticks out at least min_out px and at most max_out of the box size. Returns (mask, area cut fraction)."""
+    m = (fg > 127).astype(np.uint8); sl = _side_lines(m)
+    if sl is None: return fg, 0.0
+    c, sides, per = sl; n = len(sides); h, w = m.shape
+    ys, xs = np.where(m > 0); size = max(xs.max()-xs.min(), ys.max()-ys.min())+1; cen = np.array([xs.mean(), ys.mean()]); out = m.copy(); cut = 0
+    for j in range(n):
+        s0, s1 = sides[j], sides[(j+1) % n]                                   # they share the corner c[s0[1]]
+        if s0[3] is None or s1[3] is None or s0[2] < long*per or s1[2] < long*per: continue
+        P = _meet(s0[3], s1[3]); V = c[s0[1]].astype(np.float64)
+        if P is None or np.hypot(*(P-V)) > max_out*size*1.5: continue
+        rho = .45*min(s0[2], s1[2]); x0, x1, y0, y1 = int(max(0, P[0]-rho)), int(min(w, P[0]+rho+1)), int(max(0, P[1]-rho)), int(min(h, P[1]+rho+1))
+        if x1-x0 < 8 or y1-y0 < 8: continue
+        yy, xx = np.mgrid[y0:y1, x0:x1]; dist = np.full(xx.shape, -1e9, np.float32)
+        for p0, d in (s0[3], s1[3]):
+            nrm = np.array([d[1], -d[0]]); nrm = nrm if np.dot(cen-p0, nrm) < 0 else -nrm           # points away from the box
+            dist = np.maximum(dist, ((xx-p0[0])*nrm[0]+(yy-p0[1])*nrm[1]).astype(np.float32))
+        sel = (out[y0:y1, x0:x1] > 0) & (dist > tol) & ((xx-P[0])**2+(yy-P[1])**2 <= rho*rho)
+        if not sel.any(): continue
+        mo = float(dist[sel].max())
+        if mo < min_out or mo > max_out*size or sel.sum() > max_cut*m.sum(): continue
+        out[y0:y1, x0:x1][sel] = 0; cut += int(sel.sum())
+    if cut == 0: return fg, 0.0
+    nn, lb, st, _ = cv2.connectedComponentsWithStats(out, 8)                   # a cut can leave crumbs
+    if nn > 2: out = ((st[:, 4] >= .02*st[1:, 4].max())[lb] & (lb > 0)).astype(np.uint8)
+    return (out*255).astype(np.uint8), cut/max(1, int(m.sum()))
+
+def defringe(a, fg, px=None):
+    """v17i. The outline sits in the middle of the lens blur, so the outermost pixels of the box are part box, part backdrop: on a black box that is a light blue line.
+    For each pixel in a thin rim, take the box colour just inside (F) and the backdrop colour just outside (B). A pixel that lies on the straight line between the two
+    is a blend: give it back the box share it lost (c + (1-alpha)(F-B)). A pixel that is NOT on that line is real detail (white paper lip, printed border) and is left
+    alone. Pixels just outside the outline get F, so the soft edge of the cutout carries no backdrop. Returns (image, share of rim pixels corrected)."""
+    m = (fg > 127).astype(np.uint8)
+    if px is None: px = max(4, int(max(m.shape)*.0016))
+    din = cv2.distanceTransform(m, cv2.DIST_L2, 3); dout = cv2.distanceTransform(1-m, cv2.DIST_L2, 3)
+    f = a.astype(np.float32); core = (din > px).astype(np.float32); far = (dout > 2).astype(np.float32); sg = float(px)
+    dF = cv2.GaussianBlur(core, (0, 0), sg); F = cv2.GaussianBlur(f*core[..., None], (0, 0), sg)/np.maximum(dF, 1e-4)[..., None]
+    dB = cv2.GaussianBlur(far, (0, 0), sg); B = cv2.GaussianBlur(f*far[..., None], (0, 0), sg)/np.maximum(dB, 1e-4)[..., None]
+    rim = (din > 0) & (din <= px) & (dF > .02) & (dB > .02)
+    fb = F-B; n2 = (fb**2).sum(2); al = np.clip(((f-B)*fb).sum(2)/np.maximum(n2, 1e-3), 0, 1)
+    res = np.linalg.norm(f-(B+al[..., None]*fb), axis=2)
+    ok = rim & (n2 > 30.0**2) & (res < 14.0) & (al < .92)
+    wgt = cv2.GaussianBlur(ok.astype(np.float32), (0, 0), .8)*rim*np.clip(1.25-din/px, 0, 1)
+    out = f+(wgt*(1-al))[..., None]*fb
+    halo = (m == 0) & (dout <= px) & (dF > .02)                                # outside the outline, under the soft edge
+    out[halo] = F[halo]
+    return np.clip(out, 0, 255).astype(np.uint8), float(ok.sum())/max(1, int(rim.sum()))
+
+def dark_sheen(a, fg, med, lmax=115.0, cfull=14.0, czero=24.0):
+    """v17i. Glossy black board mirrors the blue backdrop over whole faces, far wider than the rim rim_decontaminate looks at (and its 'colour just inside' reference is
+    blue as well, so it sees nothing wrong). On a coloured backdrop, DARK pixels whose colour leans the backdrop's way lose that lean. Only weak colour is touched
+    (full strength up to chroma 14, nothing above 24), so saturated navy / royal blue print keeps its colour; lightness is not changed. Returns (image, share of box changed)."""
+    if med is None or np.max(med)-np.min(med) <= 40: return a, 0.0
+    ref = cv2.cvtColor(np.uint8(np.clip(med, 0, 255)).reshape(1, 1, 3), cv2.COLOR_RGB2LAB).astype(np.float32).reshape(3); u = ref[1:]-128; nu = float(np.hypot(*u))
+    if nu < 8: return a, 0.0
+    u /= nu; lab = cv2.cvtColor(a, cv2.COLOR_RGB2LAB).astype(np.float32); A = lab[..., 1]-128; Bb = lab[..., 2]-128
+    comp = A*u[0]+Bb*u[1]; ch = np.sqrt(A*A+Bb*Bb)
+    wgt = np.clip((lmax-lab[..., 0])/40.0, 0, 1)*np.clip((czero-comp)/(czero-cfull), 0, 1)*np.clip((comp/np.maximum(ch, 1e-3)-.75)/.15, 0, 1)*(comp > 0)*(fg > 127)
+    wgt = cv2.GaussianBlur(wgt.astype(np.float32), (0, 0), 1.0)*(fg > 127)
+    lab[..., 1] -= wgt*comp*u[0]; lab[..., 2] -= wgt*comp*u[1]
+    return cv2.cvtColor(np.clip(lab, 0, 255).astype(np.uint8), cv2.COLOR_LAB2RGB), float((wgt > .25).sum())/max(1, int((fg > 127).sum()))
+
+def floor_reflection(a, fg, med, force=False):
+    """v17i. A very glossy plain cover standing on the blue turntable mirrors it: the bottom of the cover turns grey-blue with a ragged upper border. Find a band that
+    runs the full width of the box at its foot and is shifted towards the backdrop colour compared with the plain cover just above it, and give that band the cover's
+    own colour back (hue fully, lightness mostly; fine texture kept). OPT-IN per photo ("floor_reflection": true in overrides.json): run on every photo it also
+    recoloured real blue print at the foot of a box. Even when asked for, it only acts when the cover above the band is one plain colour and the backdrop is coloured. Returns (image, band height as a share of the box)."""
+    if med is None or (np.max(med)-np.min(med) <= 40 and not force): return a, 0.0
+    m = fg > 127; ys, xs = np.where(m)
+    if len(ys) < 5000: return a, 0.0
+    top, bot = ys.min(), ys.max(); Hb = bot-top+1
+    ref0 = cv2.cvtColor(np.uint8(np.clip(med, 0, 255)).reshape(1, 1, 3), cv2.COLOR_RGB2LAB).astype(np.float32).reshape(3); u = ref0[1:]-128; u /= max(float(np.hypot(*u)), 1e-3)
+    lab = cv2.cvtColor(a, cv2.COLOR_RGB2LAB).astype(np.float32); comp = (lab[..., 1]-128)*u[0]+(lab[..., 2]-128)*u[1]      # lean towards the backdrop colour
+    rows = np.arange(top, bot+1); prof = np.array([np.median(comp[y][m[y]]) if m[y].sum() > 20 else np.nan for y in rows])
+    prof = np.where(np.isnan(prof), np.nanmedian(prof), prof); prof = cv2.GaussianBlur(prof.reshape(-1, 1).astype(np.float32), (1, 0), max(2.0, Hb*.004)).ravel()
+    base = float(np.median(prof[int(.35*Hb):int(.62*Hb)])); hot = prof > base+5.0
+    k = Hb-1-int(.012*Hb)                                  # walk up from just above the foot while the row is shifted
+    if not hot[k]: return a, 0.0
+    while k > 0 and hot[k-1]: k -= 1
+    zh = (Hb-k)/Hb
+    if not .04 <= zh <= .38: return a, 0.0
+    b0, b1 = top+max(0, k-int(.14*Hb)), top+max(1, k-int(.03*Hb)); band = m[b0:b1]
+    if band.sum() < 2000: return a, 0.0
+    refpx = lab[b0:b1][band]; ref = np.median(refpx, 0); mad = np.median(np.abs(refpx[:, 1:]-ref[1:]), 0).max()
+    if mad > 3.0 and not force: return a, 0.0              # the cover above is not one plain colour: could be artwork, leave it
+    cref = (ref[1]-128)*u[0]+(ref[2]-128)*u[1]
+    zone = m & (comp > cref+3.5); zone[:top+max(0, k-int(.04*Hb))] = False; zone[top+k+int(.03*Hb):] |= m[top+k+int(.03*Hb):]
+    zone = cv2.morphologyEx(zone.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    n, lb, st, _ = cv2.connectedComponentsWithStats(zone, 8)
+    if n < 2: return a, 0.0
+    zone = (lb == 1+int(np.argmax(st[1:, cv2.CC_STAT_AREA])))
+    zm = np.median(lab[zone], 0); w = cv2.GaussianBlur(zone.astype(np.float32), (0, 0), 3.0)*m
+    out = lab.copy()
+    for c in (1, 2): out[..., c] = lab[..., c]+w*((ref[c]+.4*(lab[..., c]-zm[c]))-lab[..., c])
+    out[..., 0] = lab[..., 0]+w*.8*(ref[0]-zm[0])
+    return cv2.cvtColor(np.clip(out, 0, 255).astype(np.uint8), cv2.COLOR_LAB2RGB), float(zh)
+
+def cap_rim_glare(a, fg, cap=232.0):
+    """v17i. A glossy top or side edge that is blown to pure white disappears into the white background, and the box looks as if a strip is missing. Where the rim is
+    near white but the box just inside is NOT white, hold the rim just under paper white so the edge still reads. White boxes are untouched. Returns (image, rim share capped)."""
+    m = (fg > 127).astype(np.uint8); R = max(6, int(max(m.shape)*.006)); d = cv2.distanceTransform(m, cv2.DIST_L2, 3)
+    rim = (d > 0) & (d <= R); core = (d > R).astype(np.float32); f = a.astype(np.float32); sg = R*1.5
+    den = cv2.GaussianBlur(core, (0, 0), sg); inner = cv2.GaussianBlur(f.mean(2)*core, (0, 0), sg)/np.maximum(den, 1e-4)
+    hot = rim & (f.min(2) > cap) & (den > .02) & (inner < 222)
+    if not hot.any(): return a, 0.0
+    wgt = cv2.GaussianBlur(hot.astype(np.float32), (0, 0), 1.0)*rim*np.clip((222-inner)/20.0, 0, 1)
+    mx = f.max(2); scale = np.where(mx > cap, cap/np.maximum(mx, 1), 1.0)
+    out = f*(1-wgt[..., None]*(1-scale[..., None]))
+    return np.clip(out, 0, 255).astype(np.uint8), float(hot.sum())/max(1, int(rim.sum()))
+
 def smooth_fg(fg):
     """Removes the scalloped staircase on outlines: blur + re-threshold the mask (corners stay sharp at this radius)."""
     sg = max(2.5, max(fg.shape)*.0015); b = cv2.GaussianBlur(fg, (0, 0), sg)
@@ -729,6 +962,16 @@ def rim_decontaminate(a, fg, frac=.022, apply=True):
     lab = cv2.cvtColor(a, cv2.COLOR_RGB2LAB).astype(np.float32); sg = max(4.0, R*.8)
     den = cv2.GaussianBlur(core, (0, 0), sg); ok = den > .02; dn = np.maximum(den, 1e-4)
     inner = [cv2.GaussianBlur(lab[..., c]*core, (0, 0), sg)/dn for c in (1, 2)]
+    # v17i: a dark rim pixel is compared with (and pulled to) the DARK colour inside, a light one with the light colour: a black border next to red/tan print was being
+    # pulled to the average of all three and came out brown.
+    dark = lab[..., 0] < 60
+    for cls in (dark, ~dark):
+        cw = core*cls; dc = cv2.GaussianBlur(cw, (0, 0), sg); use = cls & (dc > .03)
+        if not use.any(): continue
+        for i, c in enumerate((1, 2)): inner[i] = np.where(use, cv2.GaussianBlur(lab[..., c]*cw, (0, 0), sg)/np.maximum(dc, 1e-4), inner[i])
+    warm = dark & (inner[1] > 131)                 # near-black is never pulled warmer than neutral (a black border beside brown print stays black)
+    kk = np.where(warm, 3.0/np.maximum(inner[1]-128, 3.0), 1.0)
+    inner = [128+(inner[0]-128)*kk, 128+(inner[1]-128)*kk]
     blueness = (inner[1]-lab[..., 2]) + .5*np.maximum(inner[0]-lab[..., 1], 0)
     contaminated = (blueness > 9) & (lab[..., 2] < 130) & ok & rim
     share = float(contaminated[rim].mean())
@@ -901,6 +1144,8 @@ def _run_once(src, out, long=2400, pad=.125, wide=True, options=None):
                         if _hadd > .004: warn.append('mask gaps closed (+%.1f%% area)' % (_hadd*100))
                         fg, _nadd = fill_notches(fg)
                         if _nadd > .002: warn.append('shallow dents in the outline filled (+%.1f%% area)' % (_nadd*100))
+                        fg, _gap = reopen_gaps(raw, _filled, fg)          # v17i: a filled dent that is plain backdrop (slit between two boxes) is opened again
+                        if _gap > 0: warn.append('backdrop gap between pieces reopened (-%.1f%% area)' % (_gap*100))
                         if not ov.get('no_straighten'):
                             fg, _cut = straighten_outline(fg)
                             if _cut > .0015: warn.append('outline straightened (-%.1f%% area: lip trimmed)' % (_cut*100))
@@ -979,7 +1224,14 @@ def _run_once(src, out, long=2400, pad=.125, wide=True, options=None):
         if edge_moved < 0: warn.append('outline check rejected (area changed >15%): AI outline kept')
         elif edge_moved > .30: warn.append('AI mask was loose: outline moved in %.0f%% of the edge band' % (edge_moved*100))
     else:                                        # v17h: one smooth outline fitted to the sharp edge in the photo
+        _poly = not ov.get('see_through') and not ov.get('no_hull') and not ov.get('no_straighten') and mask_src == 'ai'
+        if _poly:
+            fg, _cadd = complete_corners(a, fg)   # v17i: corner the AI mask lost, rebuilt from the two straight sides where the photo shows box there
+            if _cadd > 0: warn.append('cut-off corner rebuilt (+%.1f%% area)' % (_cadd*100))
         fg, edge_moved, _evid = fit_edge(a, fg)
+        if _poly and edge_moved >= 0:
+            fg, _scut = trim_spikes(fg)           # v17i: flap / paper lip sticking out past a corner
+            if _scut > 0: warn.append('lip sticking out past a corner trimmed (-%.2f%% area)' % (_scut*100))
         if edge_moved < 0: warn.append('edge fit rejected (area changed >10%): AI outline kept')
         else:
             if edge_moved > 6: warn.append('AI mask was loose: outline moved %.0f px on average' % edge_moved)
@@ -991,6 +1243,12 @@ def _run_once(src, out, long=2400, pad=.125, wide=True, options=None):
         a = despill(a, fg, spill, _pr); a = edge_decolor(a, fg); a = cast_fix(a, fg, _pr); a = haze_fix(a, fg, _pr)      # gloss_fix removed (B4): it turned real navy/blue art black
         _c1 = _chroma(a, fg > 127)
         if _c0 >= 8 and _c1 < .75*_c0: problems.append('color strength dropped %.0f%% (%.1f->%.1f)' % ((1-_c1/_c0)*100, _c0, _c1))
+    a, _fr = defringe(a, fg)                      # v17i: half-backdrop pixels on the outline get their box colour back
+    if ov.get('floor_reflection'):                # opt-in per photo (overrides.json): on its own it cannot tell a mirrored turntable from blue print at the foot of a box
+        a, _refl = floor_reflection(a, fg, med, force=ov.get('floor_reflection') == 'force')      # v17i: turntable mirrored in the foot of a glossy plain cover
+        if _refl > 0: warn.append('turntable reflection at the foot of the box recoloured (%.0f%% of height): check' % (_refl*100))
+    a, _sheen = dark_sheen(a, fg, med)            # v17i: blue backdrop mirrored in glossy black
+    if _sheen > .25: warn.append('blue sheen taken off dark gloss (%.0f%% of box)' % (_sheen*100))
     a, _rimshare = rim_decontaminate(a, fg)       # v17d: blue backdrop light on edges, always
     if _rimshare > .35: warn.append('heavy blue edge spill (%.0f%% of rim), fixed: check' % (_rimshare*100))
     nd = 0
@@ -1006,6 +1264,7 @@ def _run_once(src, out, long=2400, pad=.125, wide=True, options=None):
     _px = a[fg > 127]; clip_frac = float(((_px.max(1) <= 4) | (_px.min(1) >= 251)).mean()) if len(_px) else 0.0
     if clip_frac > .05: problems.append('%.1f%% of box pure black/white' % (clip_frac*100))
     ok = not problems; why = '; '.join(problems) or 'ok'
+    a, _glare = cap_rim_glare(a, fg)              # v17i: blown glossy edge would vanish on white
     if spill is not None: a = edge_extend(a, fg, px=1)
     comp, bbox, soft, sh = composite(a, fg)
     # --- master (white background)
