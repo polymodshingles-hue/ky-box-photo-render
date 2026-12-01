@@ -9,7 +9,7 @@ SRGB_PROFILE = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes(
 import pipeline as flow
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ENGINE = "v17f"
+ENGINE = "v17g"
 
 def validate_output(path, source=None):
     dest = Path(path).resolve()
@@ -276,6 +276,60 @@ def clean_dust(a, fg, thr=40, maxarea=14):
     if int(keep.sum()) > 5000: return a, -int(keep.sum())      # that many 'specks' is paper texture/weave, not dust: leave it alone (negative count = skipped)
     if not keep.any(): return a, 0
     keep = cv2.dilate(keep, np.ones((3, 3), np.uint8)); out = cv2.inpaint(a, keep*255, 3, cv2.INPAINT_TELEA)
+    return out, int(keep.sum())
+
+
+def straighten_outline(fg, eps=.002, max_cut=.012):
+    """A box silhouette is a convex polygon: fit one to the hull and trim anything that sticks out past its straight edges
+    (curled or unglued paper lips, loose threads). Only removes pixels; skipped when it would cut more than max_cut of the area (round shapes)."""
+    m = (fg > 127).astype(np.uint8)
+    cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cs: return fg, 0.0
+    c = max(cs, key=cv2.contourArea); hull = cv2.convexHull(c)
+    poly = cv2.approxPolyDP(hull, eps*cv2.arcLength(hull, True), True)
+    if len(poly) < 4 or len(poly) > 8: return fg, 0.0
+    pm = np.zeros_like(m); cv2.fillPoly(pm, [poly], 1)
+    out = (m & pm)
+    cut = float(m.sum()-out.sum())/max(1, float(m.sum()))
+    if cut > max_cut: return fg, -cut
+    res = fg.copy(); res[out == 0] = 0
+    return res, cut
+
+def clean_hairs(a, fg, k=None, min_len=4, max_len=120, max_w=None, thr_min=24):
+    """Lint, hairs and dust on a flat paper or cloth surface: thin light (or dark, on light boxes) marks that sit alone on a plain patch.
+    Printed text and artwork are protected by requiring a flat surround and no other marks nearby."""
+    m = (fg > 127).astype(np.uint8); box = cv2.erode(m, np.ones((9, 9), np.uint8))
+    if box.sum() < 1000: return a, 0
+    g = cv2.cvtColor(a, cv2.COLOR_RGB2GRAY)
+    ys0, xs0 = np.where(m > 0); size = max(ys0.max()-ys0.min(), xs0.max()-xs0.min())
+    k = k or (max(9, int(size*.011)) | 1); max_w = max_w or max(6, int(size*.011))
+    med_l = float(np.median(g[m > 0])); ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    light = med_l < 150
+    resp = cv2.morphologyEx(g, cv2.MORPH_TOPHAT if light else cv2.MORPH_BLACKHAT, ker).astype(np.float32)
+    inside = resp[box > 0]
+    noise = float(np.median(np.abs(inside-np.median(inside))))*1.4826
+    thr = max(thr_min, 3.0*noise, float(np.percentile(inside, 99.0)))
+    cand = ((resp > thr) & (box > 0)).astype(np.uint8)
+    n, lab, st, cen = cv2.connectedComponentsWithStats(cand, connectivity=8)
+    if n <= 1: return a, 0
+    gf = g.astype(np.float32); mu = cv2.blur(gf, (31, 31)); sd = np.sqrt(np.maximum(cv2.blur(gf*gf, (31, 31))-mu*mu, 0))
+    sd_ref = float(np.median(sd[box > 0])); keep = np.zeros(n, bool)
+    bigs = np.where(st[:, 4] >= 20)[0]; bigs = bigs[bigs > 0]; pts = cen[bigs]      # weave candidates are 1-6 px; lint and hairs are larger
+    for i in range(1, n):
+        x, y, w, h, ar = st[i]; ln = max(w, h)
+        if ar < 20 or ln < min_len or ln > max_len or ar > 900: continue
+        ys, xs = np.where(lab[y:y+h, x:x+w] == i)
+        rect = cv2.minAreaRect(np.stack([xs, ys], 1).astype(np.float32)); sw = min(rect[1])
+        if sw > max_w: continue
+        cx, cy = cen[i]
+        if sd[int(cy), int(cx)] > sd_ref*1.8+3: continue
+        dist = np.hypot(pts[:, 0]-cx, pts[:, 1]-cy); near = ((dist < 45) & (dist > 0.5)).sum()
+        if near > 6: continue
+        keep[i] = True
+    if keep.sum() == 0: return a, 0
+    km = keep[lab].astype(np.uint8)
+    km = cv2.dilate(km, np.ones((5, 5), np.uint8))
+    out = cv2.inpaint(a, km*255, 4, cv2.INPAINT_TELEA)
     return out, int(keep.sum())
 
 def flatten(a, fg, strength=.65, tone=None):
@@ -766,6 +820,9 @@ def _run_once(src, out, long=2400, pad=.125, wide=True, options=None):
                     if not ov.get('see_through') and not ov.get('no_hull'):      # v17d: close notches/gaps by default (boxes are convex); sharpen clipped corners
                         fg, _hadd = convex_fix(fg, min_solidity=.88, restore_tips=ov.get('square_tips', False), max_add=.05)
                         if _hadd > .004: warn.append('mask gaps closed (+%.1f%% area)' % (_hadd*100))
+                        if not ov.get('no_straighten'):
+                            fg, _cut = straighten_outline(fg)
+                            if _cut > .0015: warn.append('outline straightened (-%.1f%% area: lip trimmed)' % (_cut*100))
                         _sol = solidity(fg)
                         if ov.get('strip_turntable'):
                             _cs2, _ = cv2.findContours((fg > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -851,6 +908,8 @@ def _run_once(src, out, long=2400, pad=.125, wide=True, options=None):
     nd = 0
     if ov.get('dust_cleanup', True):
         a, nd = clean_dust(a, fg)
+        a, _nh = clean_hairs(a, fg)
+        if _nh > 0: nd += _nh; warn.append('%d hair/lint marks removed' % _nh)
     if ov.get('tone', 'capture') in ('auto', 'white'):
         a = flatten(a, fg, tone=ov.get('tone'))
         a = pop(a)

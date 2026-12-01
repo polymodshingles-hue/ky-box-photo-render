@@ -13,14 +13,19 @@ sys.path.insert(0, str(Path(__file__).parent))
 import pipeline as F, make_spin_masks, build_spin, post_edit as pe
 
 T0 = time.time()
-def left(): return 160 - (time.time() - T0)
+BUDGET = float(os.environ.get('KYBOX_BUDGET', '160'))
+def left(): return BUDGET - (time.time() - T0)
 
 def main(video, label, n=48):
     video = Path(video); work = F.ROOT / '_work' / 'spin_tmp' / label; full = work / 'full'; mask = work / 'mask'; fin = work / 'mask_final'
-    for d in (full, mask, fin): d.mkdir(parents=True, exist_ok=True)
+    strip = work / 'strip'
+    for d in (full, mask, fin, strip): d.mkdir(parents=True, exist_ok=True)
     frames = sorted(full.glob('f_*.jpg'))
     if len(frames) < n:
-        dur = float(subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', str(video)]).decode().strip())
+        try:
+            dur = float(subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', str(video)]).decode().strip())
+        except (FileNotFoundError, OSError):
+            _c = cv2.VideoCapture(str(video)); dur = _c.get(cv2.CAP_PROP_FRAME_COUNT) / (_c.get(cv2.CAP_PROP_FPS) or 30); _c.release()
         for old in full.glob('*'): old.unlink()
         r = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(video), '-vf', f'fps={n}/{dur:.3f},scale=2160:-2', '-frames:v', str(n), '-q:v', '3', str(full / 'f_%03d.jpg')], capture_output=True, text=True, timeout=max(30, left()))
         frames = sorted(full.glob('f_*.jpg'))
@@ -37,7 +42,7 @@ def main(video, label, n=48):
             todo = todo[1:]
         return main(video, label, n) if False else (print('SPIN INCOMPLETE (masks done, rerun for strip/build)') or 1)
     for f in frames:
-        o = fin / (f.stem + '.png')
+        o = strip / (f.stem + '.png')
         if o.exists(): continue
         if left() < 10: print('SPIN INCOMPLETE (strip)'); return 1
         with Image.open(mask / (f.stem + '.png')) as mm: m = np.asarray(mm.convert('L'))
@@ -50,17 +55,20 @@ def main(video, label, n=48):
     # frames where the strip ate part of the box: rebuild them from the original mask, cut at the box base row and the box's usual width
     bb = {}
     for f in frames:
-        with Image.open(fin / (f.stem + '.png')) as mm: b = mm.convert('L').point(lambda v: 255 if v > 127 else 0).getbbox()
+        with Image.open(strip / (f.stem + '.png')) as mm: b = mm.convert('L').point(lambda v: 255 if v > 127 else 0).getbbox()
         bb[f] = b
     hs = np.array([b[3] - b[1] for b in bb.values()]); ref_h = np.percentile(hs, 75)
     good = [b for b in bb.values() if (b[3] - b[1]) >= .88 * ref_h]
     areas = []
     for f in frames:
-        with Image.open(fin / (f.stem + '.png')) as mm: areas.append(int((np.asarray(mm.convert('L')) > 127).sum()))
+        with Image.open(strip / (f.stem + '.png')) as mm: areas.append(int((np.asarray(mm.convert('L')) > 127).sum()))
     areas = np.array(areas, float); N = len(areas)
     nb_med = np.array([np.median([areas[(i + d) % N] for d in range(-4, 5) if d]) for i in range(N)])
     bad = [f for i, f in enumerate(frames) if (bb[f][3] - bb[f][1]) < .88 * ref_h or areas[i] < .88 * nb_med[i]]
     good = [bb[f] for f in frames if f not in bad] or good
+    import shutil as _sh
+    for f in frames:
+        if f not in bad: _sh.copyfile(strip / (f.stem + '.png'), fin / (f.stem + '.png'))
     if bad and good:
         ybot = int(np.median([b[3] for b in good])); xl = int(min(b[0] for b in good)); xr = int(max(b[2] for b in good))
         for f in bad:
@@ -68,8 +76,18 @@ def main(video, label, n=48):
             m[ybot + int(.01 * m.shape[0]):] = False; m[:, :xl] = False; m[:, xr:] = False
             Image.fromarray(m.astype(np.uint8) * 255).save(fin / (f.stem + '.png'))
         print('rebuilt', len(bad), 'frames from the base row')
+    # final check on the masks that will be built: a good spin has a smooth area from frame to frame
+    fa = np.array([int((np.asarray(Image.open(fin / (f.stem + '.png')).convert('L')) > 127).sum()) for f in frames], float)
+    fm = np.array([np.median([fa[(i + d) % N] for d in range(-4, 5) if d]) for i in range(N)])
+    odd = [i for i in range(N) if fa[i] < .85 * fm[i] or fa[i] > 1.18 * fm[i]]
+    print('final-mask check: %d of %d frames off by >15%% from neighbours' % (len(odd), N))
+    if len(odd) > .15 * N:
+        (work / 'FAILED').write_text('%d of %d frames uneven' % (len(odd), N)); print('SPIN FAILED %s: %d of %d frames uneven (light box / bad mask) - needs a human' % (label, len(odd), N)); return 2
     if left() < 60: print('SPIN INCOMPLETE (build next)'); return 1
-    with F.writer(): build_spin.build(label, full, fin)
+    try:
+        with F.writer(): build_spin.build(label, full, fin, deadline=T0 + BUDGET - 10)
+    except TimeoutError:
+        print('SPIN INCOMPLETE (build, rerun)'); return 1
     print('SPIN DONE', label); return 0
 
 if __name__ == '__main__':
