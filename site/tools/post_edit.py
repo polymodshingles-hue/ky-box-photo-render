@@ -9,7 +9,7 @@ SRGB_PROFILE = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes(
 import pipeline as flow
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ENGINE = "v17g"
+ENGINE = "v17h"
 
 def validate_output(path, source=None):
     dest = Path(path).resolve()
@@ -428,6 +428,63 @@ def snap_edge(a, fg, r=None):
     if not .85 < out.sum()/max(1, m.sum()) < 1.15: return fg, -1.0
     return (out*255).astype(np.uint8), moved
 
+def fit_edge(a, fg, reach=.010, step=3):
+    """v17h. Put the outline on the real box edge seen in the photo, as one smooth line (replaces regrow + snap_edge, which decided pixel by pixel and so ate glossy
+    edges that mirror the backdrop, and added contact-shadow chunks). Walk the outline; at each point look a short way in and out along the normal for a SHARP colour
+    step; then pick, by dynamic programming, the outermost sharp step that runs coherently along the outline (the line may drift at most 1 px per 3 px travelled, so it
+    cannot go ragged, follow single pixels, or jump to artwork). Soft steps (shadows, out-of-focus) do not count. Where the photo shows no sharp step (pale box on a pale
+    backdrop) the incoming outline is carried through smoothly. Returns (mask, mean shift in px, share of the outline that had edge evidence); (fg, -1, 0) if rejected."""
+    m = (fg > 127).astype(np.uint8); h, w = m.shape
+    ys, xs = np.where(m > 0)
+    if len(xs) < 500: return fg, 0.0, 0.0
+    size = max(xs.max()-xs.min(), ys.max()-ys.min())+1; r = max(8, int(size*reach)); g = 5
+    lab = cv2.cvtColor(cv2.GaussianBlur(a, (0, 0), 1.0), cv2.COLOR_RGB2LAB).astype(np.float32); lab[..., 0] *= .7
+    cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE); big = max(cv2.contourArea(c) for c in cs)
+    out = np.zeros_like(m); tot = 0.0; ntot = 0; evid = 0.0
+    offs = np.arange(-r-g, r+g+1, dtype=np.float32); K = 2*r+1; kk = np.arange(K, dtype=np.float32); lam = .35
+    for c in cs:
+        if cv2.contourArea(c) < .03*big or len(c) < 40*step:
+            cv2.drawContours(out, [c], -1, 1, cv2.FILLED); continue
+        p = c.reshape(-1, 2).astype(np.float32)
+        ps = cv2.GaussianBlur(np.tile(p, (3, 1)).reshape(-1, 1, 2), (1, 0), 2.0, borderType=cv2.BORDER_REPLICATE).reshape(-1, 2)[len(p):2*len(p)][::step].copy()
+        N = len(ps); t = np.roll(ps, -4, 0)-np.roll(ps, 4, 0); t /= np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-6)
+        nrm = np.stack([t[:, 1], -t[:, 0]], 1)
+        qi = np.round(ps+nrm*4).astype(int); qi[:, 0] = np.clip(qi[:, 0], 0, w-1); qi[:, 1] = np.clip(qi[:, 1], 0, h-1)
+        if m[qi[:, 1], qi[:, 0]].mean() > .5: nrm = -nrm                              # normal must point out of the box
+        mx = ps[:, 0:1]+nrm[:, 0:1]*offs[None]; my = ps[:, 1:2]+nrm[:, 1:2]*offs[None]
+        P = cv2.remap(lab, mx.astype(np.float32), my.astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)      # colour profiles across the outline
+        def dif(d): return np.linalg.norm(P[:, g+d:g+d+K]-P[:, g-d:g-d+K], axis=2)
+        def along(e): return cv2.blur(np.concatenate([e[-4:], e, e[:4]]), (1, 7))[4:-4]      # average along the outline: real edges add up, noise does not
+        e1 = along(dif(1)); ew = along(dif(g))
+        e1s = cv2.GaussianBlur(e1, (7, 1), 1.5)
+        ridge = (e1 >= np.roll(e1, 1, 1)) & (e1 >= np.roll(e1, -1, 1))
+        q = ridge & (e1 >= 4.0) & (e1 >= .27*ew)                                      # sharp step (a shadow edge is wide: small e1 against ew)
+        qs = (e1s >= cv2.dilate(e1s, np.ones((1, 9), np.uint8))) & (e1s >= 7.0) & (ew >= 28.0)      # out-of-focus but strong edge: middle of the blur; weaker claim than a sharp one
+        # never cut off something that is not backdrop: an inward candidate is dropped when the strip it would discard (between it and the incoming outline) holds flat
+        # pixels that differ from the backdrop colour sampled just outside. This keeps thin glossy side panels and bright lips whose outer edge is too faint to detect.
+        bgc = P[:, -3:].mean(1)
+        nb = (along(np.linalg.norm(P[:, g:g+K]-bgc[:, None], axis=2)) > 5.0).astype(np.float32); nb[:, r+1:] = 0
+        cum = np.cumsum(nb[:, ::-1], 1)[:, ::-1]
+        def beyond(j): return np.concatenate([cum[:, j:], np.zeros((N, j), np.float32)], 1)      # non-backdrop px from k+j out to the incoming outline
+        keep = ~((beyond(2) >= 3) & (beyond(2) >= .5*np.maximum(r-kk[None]-1, 1))); keeps = beyond(8) < 3      # a blurred edge owns its own +-8 px ramp
+        U = np.maximum(q*keep*(1.0+.6*kk[None]/K)*np.clip(e1/8.0, .5, 1.0), qs*keeps*.4)                 # outer sharp edges preferred
+        U = cv2.GaussianBlur(U.astype(np.float32), (5, 1), 1.0)
+        def dp(start=None):
+            S = np.full((N, K), -1e9, np.float32); B = np.zeros((N, K), np.int8)
+            S[0] = U[0] if start is None else np.where(kk == start, U[0], -1e9)
+            for i in range(1, N):
+                prev = S[i-1]; cand = np.stack([np.roll(prev, 1)-lam, prev, np.roll(prev, -1)-lam]); cand[0, 0] = -1e9; cand[2, -1] = -1e9
+                j = cand.argmax(0); S[i] = cand[j, np.arange(K)]+U[i]; B[i] = j-1
+            return S, B
+        S, B = dp(); k0 = int(S[-1].argmax()); S, B = dp(k0)                          # second pass closes the loop
+        end = S[-1].copy(); end[np.abs(kk-k0) > 1] = -1e9; d = np.zeros(N, np.int32); d[-1] = int(end.argmax())
+        for i in range(N-1, 0, -1): d[i-1] = d[i]+B[i, d[i]]
+        df = cv2.GaussianBlur(np.tile((d-r).astype(np.float32), 3).reshape(-1, 1), (1, 0), 2.0).ravel()[N:2*N]
+        cv2.fillPoly(out, [np.round((ps+nrm*df[:, None])*16).astype(np.int32)], 1, lineType=cv2.LINE_8, shift=4)
+        tot += float(np.abs(df).sum()); ntot += N; evid += float((U[np.arange(N), d] > .2).sum())
+    if not .90 < out.sum()/max(1, m.sum()) < 1.10: return fg, -1.0, 0.0
+    return (out*255).astype(np.uint8), tot/max(1, ntot), evid/max(1, ntot)
+
 def edge_extend(a, fg, px=None):
     """Colour decontamination: repaint the outer few pixels of the box with colour pulled from just inside it, so no backdrop colour sits in the feathered edge."""
     m = (fg > 127).astype(np.uint8)
@@ -472,6 +529,28 @@ def convex_fix(fg, min_solidity=.975, restore_tips=False, max_add=None):
             if sp is not None: cv2.fillPoly(h, [sp], 1)          # rounded-off box corners get their sharp tip back (never removes area)
             added += int((h > out).sum()); out = np.maximum(out, h)
     return (out*255).astype(np.uint8), added/max(1, int(m.sum()))
+
+def fill_notches(fg, max_depth=.02, max_ratio=.10):
+    """v17h. Open boxes and sets are not convex, so convex_fix leaves them alone, and a pale or mirror-like lip that the AI mask missed stays missing (a shallow bite out of
+    a straight edge). Fill every SHALLOW dent in the outline with its straight chord: depth under max_depth of the box size and under max_ratio of the dent's own length.
+    Real concave corners (open lid against the base) are deep and stay. fit_edge afterwards pulls the line back wherever the photo shows a real edge. Returns (mask, area added)."""
+    m = (fg > 127).astype(np.uint8); out = m.copy()
+    ys, xs = np.where(m > 0)
+    if len(xs) < 500: return fg, 0.0
+    size = max(xs.max()-xs.min(), ys.max()-ys.min())+1
+    cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    for c in cs:
+        if cv2.contourArea(c) < 5000: continue
+        try:
+            dd = cv2.convexityDefects(c, cv2.convexHull(c, returnPoints=False))
+        except cv2.error: continue
+        if dd is None: continue
+        for s0, e0, _f, dep in dd.reshape(-1, 4):
+            dep = dep/256.0; span = float(np.hypot(*(c[e0, 0]-c[s0, 0]).astype(float)))
+            if dep < 2 or dep > max_depth*size or dep > max_ratio*span: continue
+            seg = c[s0:e0+1] if e0 > s0 else np.concatenate([c[s0:], c[:e0+1]])
+            cv2.fillPoly(out, [seg], 1)
+    return (out*255).astype(np.uint8), float(int(out.sum())-int(m.sum()))/max(1, int(m.sum()))
 
 def smooth_fg(fg):
     """Removes the scalloped staircase on outlines: blur + re-threshold the mask (corners stay sharp at this radius)."""
@@ -820,6 +899,8 @@ def _run_once(src, out, long=2400, pad=.125, wide=True, options=None):
                     if not ov.get('see_through') and not ov.get('no_hull'):      # v17d: close notches/gaps by default (boxes are convex); sharpen clipped corners
                         fg, _hadd = convex_fix(fg, min_solidity=.88, restore_tips=ov.get('square_tips', False), max_add=.05)
                         if _hadd > .004: warn.append('mask gaps closed (+%.1f%% area)' % (_hadd*100))
+                        fg, _nadd = fill_notches(fg)
+                        if _nadd > .002: warn.append('shallow dents in the outline filled (+%.1f%% area)' % (_nadd*100))
                         if not ov.get('no_straighten'):
                             fg, _cut = straighten_outline(fg)
                             if _cut > .0015: warn.append('outline straightened (-%.1f%% area: lip trimmed)' % (_cut*100))
@@ -889,14 +970,21 @@ def _run_once(src, out, long=2400, pad=.125, wide=True, options=None):
     k = 3200/max(a.shape[:2])
     if k < 1: a = cv2.resize(a, None, fx=k, fy=k, interpolation=cv2.INTER_AREA); fg = cv2.resize(fg, (a.shape[1], a.shape[0]), interpolation=cv2.INTER_LINEAR)
     fg0_area = int((fg > 127).sum())
-    if not ov.get('no_regrow'):
-        fg, _rg = regrow(a, fg)
-        if _rg > .004: warn.append('edge regrown (+%.1f%% area)' % (_rg*100))
-        elif _rg < 0: warn.append('edge regrow rejected (would add too much)')
-    fg, edge_moved = snap_edge(a, fg)
+    if ov.get('legacy_edge'):                    # v17g behaviour: per-pixel regrow + snap (kept for comparison only)
+        if not ov.get('no_regrow'):
+            fg, _rg = regrow(a, fg)
+            if _rg > .004: warn.append('edge regrown (+%.1f%% area)' % (_rg*100))
+            elif _rg < 0: warn.append('edge regrow rejected (would add too much)')
+        fg, edge_moved = snap_edge(a, fg)
+        if edge_moved < 0: warn.append('outline check rejected (area changed >15%): AI outline kept')
+        elif edge_moved > .30: warn.append('AI mask was loose: outline moved in %.0f%% of the edge band' % (edge_moved*100))
+    else:                                        # v17h: one smooth outline fitted to the sharp edge in the photo
+        fg, edge_moved, _evid = fit_edge(a, fg)
+        if edge_moved < 0: warn.append('edge fit rejected (area changed >10%): AI outline kept')
+        else:
+            if edge_moved > 6: warn.append('AI mask was loose: outline moved %.0f px on average' % edge_moved)
+            if _evid < .40: warn.append('only %.0f%% of the outline has a visible edge in the photo (pale box on pale backdrop?): check' % (_evid*100))
     snap_area = int((fg > 127).sum())
-    if edge_moved < 0: warn.append('outline check rejected (area changed >15%): AI outline kept')
-    elif edge_moved > .30: warn.append('AI mask was loose: outline moved in %.0f%% of the edge band' % (edge_moved*100))
     if spill is not None and ov.get('confirmed_neutral_stock') is True:
         _c0 = _chroma(a, fg > 127)
         _pr = art_protect(a, fg)
