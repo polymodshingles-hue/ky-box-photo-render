@@ -552,13 +552,14 @@ def fill_notches(fg, max_depth=.02, max_ratio=.10):
             cv2.fillPoly(out, [seg], 1)
     return (out*255).astype(np.uint8), float(int(out.sum())-int(m.sum()))/max(1, int(m.sum()))
 
-def reopen_gaps(img, pre, new, thr=7.0, edge_max=1.8, dbg=None):
+def reopen_gaps(img, pre, new, med=None, thr=7.0, edge_max=1.8, wall_min=21.0, min_area=.0015, dbg=None):
     """v17i. convex_fix / fill_notches close dents in the outline without looking at the photo, so the slit of backdrop between two boxes standing side by side was filled
     in and shipped as a blue wedge. Look at what those steps ADDED (new minus pre): added pixels that have the colour of the backdrop right next to them, and are reached
     from the backdrop without crossing anything else, are backdrop, and are taken out again (the backdrop colour is followed step by step into the slit, so a slit that
-    runs from the dark backdrop down to the lit turntable is followed all the way). Thin strips stay filled (a glossy edge that mirrors the backdrop is thin and is not
+    runs from the dark backdrop down to the lit turntable is followed all the way). Small and thin dents stay filled (a glossy edge that mirrors the backdrop is thin and is not
     exactly backdrop coloured), and so does any dent whose fill line runs along a visible edge in the photo (a mirror-like lip the AI mask missed: the fill was right).
     Returns (mask, share of the box area reopened)."""
+    if med is None or np.max(med)-np.min(med) <= 40: return new, 0.0      # only on a coloured backdrop: on grey/white a pale box side cannot be told from backdrop
     H, W = new.shape; sc = min(1.0, 1600.0/max(H, W)); sz = (max(1, int(W*sc)), max(1, int(H*sc)))
     p = cv2.resize(pre, sz, interpolation=cv2.INTER_NEAREST) > 127; n = cv2.resize(new, sz, interpolation=cv2.INTER_NEAREST) > 127
     added = n & ~p
@@ -569,6 +570,7 @@ def reopen_gaps(img, pre, new, thr=7.0, edge_max=1.8, dbg=None):
     lab = lab[y0:y1, x0:x1]; o0 = (~n[y0:y1, x0:x1]).astype(np.float32)
     grad = sum(np.hypot(cv2.Sobel(lab[..., c], cv2.CV_32F, 1, 0), cv2.Sobel(lab[..., c], cv2.CV_32F, 0, 1)) for c in range(3))/8.0
     grad = cv2.dilate(grad, np.ones((5, 5), np.uint8))
+    wall = cv2.dilate(p[y0:y1, x0:x1].astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
     mouth = (cv2.dilate(o0.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & (cv2.distanceTransform(1-p[y0:y1, x0:x1].astype(np.uint8), cv2.DIST_L2, 3) > 6)
     # anchor: the backdrop colour carried in from the real outside over a long range. Reopened pixels must share its hue (a*, b*), whatever their lightness; this stops
     # the step-by-step following from creeping across a soft edge into a pale box face.
@@ -593,8 +595,11 @@ def reopen_gaps(img, pre, new, thr=7.0, edge_max=1.8, dbg=None):
         ci = lb == i; io = ci & mouth                      # the line the fill drew across the dent, away from its two ends
         # a visible edge along that line is the real outline of a mirror-like lip the AI mask missed (the fill was right): keep it. Plain backdrop there = a gap.
         es = float(np.median(grad[io])) if io.sum() >= 8 else 99.0
-        keep[i] = st[i, cv2.CC_STAT_AREA] >= max(40, .0004*n.sum()) and thick[ci].sum() >= .35*st[i, cv2.CC_STAT_AREA] and es < edge_max
-        if dbg is not None: dbg.append((int(st[i, cv2.CC_STAT_AREA]), round(es, 2), bool(keep[i])))
+        # ... and the walls of a gap are real box edges: the AI outline inside the dent sits on a strong edge (dark board against the backdrop). Where the AI outline
+        # wanders through a pale side panel that has taken on the backdrop colour there is no such edge: that dent is box, keep it filled.
+        iw = ci & wall; ew = float(np.median(grad[iw])) if iw.sum() >= 8 else 0.0
+        keep[i] = st[i, cv2.CC_STAT_AREA] >= max(40, min_area*n.sum()) and thick[ci].sum() >= .35*st[i, cv2.CC_STAT_AREA] and es < edge_max and ew >= wall_min
+        if dbg is not None: dbg.append((int(st[i, cv2.CC_STAT_AREA]), round(es, 2), round(ew, 2), bool(keep[i])))
     rem = keep[lb]
     if not rem.any(): return new, 0.0
     full = np.zeros(sz[::-1], np.uint8); full[y0:y1, x0:x1] = rem
@@ -1144,7 +1149,7 @@ def _run_once(src, out, long=2400, pad=.125, wide=True, options=None):
                         if _hadd > .004: warn.append('mask gaps closed (+%.1f%% area)' % (_hadd*100))
                         fg, _nadd = fill_notches(fg)
                         if _nadd > .002: warn.append('shallow dents in the outline filled (+%.1f%% area)' % (_nadd*100))
-                        fg, _gap = reopen_gaps(raw, _filled, fg)          # v17i: a filled dent that is plain backdrop (slit between two boxes) is opened again
+                        fg, _gap = reopen_gaps(raw, _filled, fg, backdrop_sample(raw, fg)[0])          # v17i: a filled dent that is plain backdrop (slit between two boxes) is opened again
                         if _gap > 0: warn.append('backdrop gap between pieces reopened (-%.1f%% area)' % (_gap*100))
                         if not ov.get('no_straighten'):
                             fg, _cut = straighten_outline(fg)
