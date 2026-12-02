@@ -728,10 +728,10 @@ def defringe(a, fg, px=None):
     out[halo] = F[halo]
     return np.clip(out, 0, 255).astype(np.uint8), float(ok.sum())/max(1, int(rim.sum()))
 
-def dark_sheen(a, fg, med, lmax=115.0, cfull=14.0, czero=24.0):
+def dark_sheen(a, fg, med, lmax=115.0, cfull=8.0, czero=13.0):
     """v17i. Glossy black board mirrors the blue backdrop over whole faces, far wider than the rim rim_decontaminate looks at (and its 'colour just inside' reference is
     blue as well, so it sees nothing wrong). On a coloured backdrop, DARK pixels whose colour leans the backdrop's way lose that lean. Only weak colour is touched
-    (full strength up to chroma 14, nothing above 24), so saturated navy / royal blue print keeps its colour; lightness is not changed. Returns (image, share of box changed)."""
+    (full strength up to chroma 8, nothing above 13: measured on the catalogue, sheen on black board sits at 2-7, navy print at 10 and up), so navy / royal blue print keeps its colour; lightness is not changed. Returns (image, share of box changed)."""
     if med is None or np.max(med)-np.min(med) <= 40: return a, 0.0
     ref = cv2.cvtColor(np.uint8(np.clip(med, 0, 255)).reshape(1, 1, 3), cv2.COLOR_RGB2LAB).astype(np.float32).reshape(3); u = ref[1:]-128; nu = float(np.hypot(*u))
     if nu < 8: return a, 0.0
